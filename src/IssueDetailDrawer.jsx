@@ -20,10 +20,39 @@ function formatDateTime(value) {
   }).format(date)
 }
 
-function formatConfidence(value) {
-  if (value === null || value === undefined || value === '') return 'Not available'
-  const confidence = Number(value)
-  return Number.isFinite(confidence) ? `${Math.round(confidence * 100)}%` : 'Not available'
+function formatBreakdownValue(value) {
+  if (typeof value === 'number') {
+    return new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(value)
+  }
+  if (value && typeof value === 'object') return JSON.stringify(value)
+  return String(value)
+}
+
+function formatBreakdownLabel(value) {
+  return String(value).replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())
+}
+
+function formatPriorityWeight(value) {
+  const weight = Number(value)
+  return Number.isFinite(weight)
+    ? `${formatBreakdownValue(weight * 100)}%`
+    : formatBreakdownValue(value)
+}
+
+function formatPriorityFactorLabel(value) {
+  const labels = {
+    severity: 'Severity',
+    age: 'Time open',
+    reporters: 'Number of reports',
+    issue_risk: 'Issue-type risk',
+    reopened: 'Reopened case',
+  }
+  return labels[String(value).toLowerCase()] || formatBreakdownLabel(value)
+}
+
+function isPoorImageQuality(value) {
+  if (typeof value !== 'string' || !value.trim()) return true
+  return /poor|unavailable|missing|blurry|dark|irrelevant|no image|no photo|not available|not recorded|unknown|\bn\/?a\b/i.test(value)
 }
 
 function decodePath(value) {
@@ -82,24 +111,41 @@ async function signImages(values, bucket) {
   }))
 }
 
-function getPriorityDetails(breakdown, level) {
-  if (!breakdown || typeof breakdown !== 'object') return null
+function getPriorityDetails(breakdown, level, priorityScore) {
+  const source = breakdown && typeof breakdown === 'object' ? breakdown : {}
   const levelKeys = level === 'district'
     ? ['district', 'district_level', 'district_score', 'priority_score_district', 'districtScore']
     : ['state', 'state_level', 'state_score', 'priority_score_state', 'stateScore']
-  const section = !Array.isArray(breakdown)
-    ? levelKeys.map((key) => breakdown[key]).find((value) => value && typeof value === 'object') || breakdown
-    : breakdown
-  const explanation = section.explanation || section.summary || section.reason || ''
+  const section = !Array.isArray(source)
+    ? levelKeys.map((key) => source[key]).find((value) => value && typeof value === 'object') || source
+    : source
+  const explanation = typeof section.explanation === 'string' ? section.explanation : ''
   const factorSource = Array.isArray(section)
     ? section
     : section.factors || section.factor_breakdown || section.components || section.items
   const factors = Array.isArray(factorSource) ? factorSource : []
-  const excluded = new Set(['explanation', 'summary', 'reason', 'factors', 'factor_breakdown', 'components', 'items'])
+  const parseNumber = (value) => {
+    const number = Number(value)
+    return value != null && Number.isFinite(number) ? number : null
+  }
+  const score = parseNumber(
+    section.score ?? section.priority_score ?? section.priorityScore ?? priorityScore,
+  )
+  const rank = parseNumber(section.rank)
+  const count = parseNumber(section.count)
+  const severityEvidence = !Array.isArray(source)
+    && source.severity_evidence && typeof source.severity_evidence === 'object'
+    ? source.severity_evidence
+    : null
+  const excluded = new Set([
+    'explanation', 'summary', 'reason', 'factors', 'factor_breakdown',
+    'components', 'items', 'score', 'priority_score', 'priorityScore', 'rank', 'count',
+    'severity_evidence',
+  ])
   const otherValues = !Array.isArray(section) && !Array.isArray(factorSource)
     ? Object.entries(section).filter(([key]) => !excluded.has(key))
     : []
-  return { explanation, factors: Array.isArray(factors) ? factors : [], otherValues }
+  return { explanation, factors, otherValues, score, rank, count, severityEvidence }
 }
 
 function Field({ label, children }) {
@@ -132,38 +178,141 @@ function ImageGallery({ images, label }) {
   )
 }
 
-function PriorityBreakdown({ value, level }) {
-  const details = getPriorityDetails(value, level)
-  if (!details) return <p className="detail-muted">No stored priority explanation is available yet.</p>
+function PriorityBreakdown({ value, level, score, severityScore }) {
+  const details = getPriorityDetails(value, level, score)
+  const factors = details.factors.map((factor, index) => ({
+    ...factor,
+    label: formatPriorityFactorLabel(factor.factor || `Factor ${index + 1}`),
+    rawValue: factor.raw_value,
+    points: factor.points,
+  }))
+  const hasNumericalDetails = factors.some((factor) => (
+    factor.rawValue != null || factor.weight != null || factor.points != null
+  ))
+    || details.otherValues.length > 0
+    || details.rank != null
+    || details.count != null
+  const imageQuality = details.severityEvidence?.image_quality
+  const qualityNeedsCaution = isPoorImageQuality(imageQuality)
+  const mismatchFlagged = details.severityEvidence?.mismatch === true
+  const hasCaution = qualityNeedsCaution || mismatchFlagged
 
   return (
     <div className="priority-breakdown">
-      {details.explanation && <p className="priority-explanation">{details.explanation}</p>}
-      {details.factors.length > 0 && (
-        <div className="factor-list">
-          {details.factors.map((factor, index) => (
-            <article className="factor-row" key={`${factor.factor || factor.name || 'factor'}-${index}`}>
-              <div>
-                <strong>{factor.factor || factor.name || factor.label || `Factor ${index + 1}`}</strong>
-                {factor.explanation && <p>{factor.explanation}</p>}
-              </div>
-              <span>
-                {factor.points_contributed ?? factor.points ?? factor.contribution ?? '—'}
-                {factor.weight != null && <small> · weight {factor.weight}</small>}
+      <section className="priority-human-summary">
+        <h4>Saved overview</h4>
+        <p className="priority-explanation">
+          {details.explanation || 'Saved overview unavailable for this report.'}
+        </p>
+      </section>
+      {!details.explanation && factors.length > 0 && (
+        <section className="priority-factor-overview">
+          <h4>Recorded factors</h4>
+          <div className="priority-factor-tags">
+            {factors.map((factor, index) => (
+              <span className="priority-factor-tag" key={`${factor.label}-${index}`}>
+                {factor.label}
               </span>
-            </article>
-          ))}
-        </div>
+            ))}
+          </div>
+        </section>
       )}
-      {details.otherValues.map(([key, item]) => (
-        <div className="breakdown-value" key={key}>
-          <span>{key.replaceAll('_', ' ')}</span>
-          <strong>{typeof item === 'object' ? JSON.stringify(item) : String(item)}</strong>
-        </div>
-      ))}
-      {!details.explanation && !details.factors.length && !details.otherValues.length && (
-        <p className="detail-muted">No stored priority explanation is available yet.</p>
+      {hasNumericalDetails ? (
+        <details className="priority-calculation-details">
+          <summary>Show calculation details</summary>
+          <section className="priority-number-section">
+            <h4>Calculation details</h4>
+            <p className="priority-rank-note">
+              Priority rank uses all listed factors together; severity alone does not determine the rank.
+            </p>
+            {factors.some((factor) => (
+              factor.rawValue != null || factor.weight != null || factor.points != null
+            )) && (
+              <div className="factor-list">
+                {factors.map((factor, index) => (
+                  <article className="factor-row" key={`${factor.label}-calculation-${index}`}>
+                    <div className="factor-description">
+                      <strong>{factor.label}</strong>
+                      {factor.explanation && <p>{factor.explanation}</p>}
+                    </div>
+                    <div className="factor-metrics">
+                      {factor.rawValue != null && (
+                        <span className="factor-metric">
+                          <small>Recorded value</small>
+                          <strong>{formatBreakdownValue(factor.rawValue)}</strong>
+                        </span>
+                      )}
+                      {factor.weight != null && (
+                        <span className="factor-metric">
+                          <small>Weight</small>
+                          <strong>{formatPriorityWeight(factor.weight)}</strong>
+                        </span>
+                      )}
+                      {factor.points != null && (
+                        <span className="factor-metric">
+                          <small>Points contributed</small>
+                          <strong>{formatBreakdownValue(factor.points)}</strong>
+                        </span>
+                      )}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+            {details.otherValues.map(([key, item]) => (
+              <div className="breakdown-value" key={key}>
+                <span>{formatBreakdownLabel(key)}</span>
+                <strong>{formatBreakdownValue(item)}</strong>
+              </div>
+            ))}
+            {details.rank != null && (
+              <div className="breakdown-value">
+                <span>{level === 'district' ? 'District rank at calculation' : 'State rank at calculation'}</span>
+                <strong>{details.rank}{details.count == null ? '' : ` of ${details.count}`}</strong>
+              </div>
+            )}
+          </section>
+        </details>
+      ) : (
+        <p className="detail-muted">Calculation details unavailable for this report.</p>
       )}
+      <section className="severity-evidence-section">
+        <div className="severity-evidence-heading">
+          <h4>Severity assessment evidence</h4>
+          <span>
+            Severity score: {severityScore == null ? 'Unavailable' : `${formatBreakdownValue(Number(severityScore))}/100`}
+          </span>
+        </div>
+        {!details.severityEvidence ? (
+          <p className="severity-evidence-unavailable">Severity evidence unavailable for this report.</p>
+        ) : (
+          <div className="severity-evidence-grid">
+            <div>
+              <span>Reason</span>
+              <strong>{details.severityEvidence.reason || 'Unavailable'}</strong>
+            </div>
+            <div>
+              <span>Image quality</span>
+              <strong>{imageQuality || 'Unavailable'}</strong>
+            </div>
+            <div>
+              <span>Photo/text mismatch</span>
+              <strong>{details.severityEvidence.mismatch === true
+                ? 'Flagged'
+                : details.severityEvidence.mismatch === false ? 'Not flagged' : 'Unavailable'}</strong>
+            </div>
+          </div>
+        )}
+        {hasCaution && (
+          <p className="severity-evidence-caution" role="note">
+            {mismatchFlagged && qualityNeedsCaution
+              ? 'A photo/text mismatch was flagged and image quality is poor or unavailable. Review the severity assessment.'
+              : mismatchFlagged
+                ? 'A photo/text mismatch was flagged. Review the severity assessment.'
+                : 'Image quality is poor or unavailable. Review the severity assessment.'}
+          </p>
+        )}
+      </section>
     </div>
   )
 }
@@ -199,11 +348,10 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
   const isDistrict = admin.role === 'districtadmin'
   const priorityLevel = isDistrict ? 'district' : 'state'
   const priorityScore = isDistrict ? record.priority_score_district : record.priority_score_state
-  const priorityConfidence = isDistrict ? record.priority_confidence_district : record.priority_confidence_state
   const priorityColumn = isDistrict ? 'priority_score_district' : 'priority_score_state'
   const priorityDetails = useMemo(
-    () => getPriorityDetails(record.priority_breakdown, priorityLevel),
-    [priorityLevel, record.priority_breakdown],
+    () => getPriorityDetails(record.priority_breakdown, priorityLevel, priorityScore),
+    [priorityLevel, priorityScore, record.priority_breakdown],
   )
   const isActivePriority = activePriorityStatuses.includes(record.status)
   const priorityRankIsCurrent = priorityRanking.reportId === record.report_id
@@ -240,18 +388,37 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
         total: null,
       })
 
+      if (isDistrict && (record.department_id == null || record.district_id == null)) {
+        if (active) {
+          setPriorityRanking({
+            reportId: record.report_id,
+            loading: false,
+            error: 'Could not calculate district rank: department or district is not recorded.',
+            rank: null,
+            total: null,
+          })
+        }
+        return
+      }
+
       try {
         const countOptions = { count: 'exact', head: true }
-        const [higherPriority, totalPriority] = await Promise.all([
-          supabase.from('GovtReport')
+        const buildRankingQuery = () => {
+          let query = supabase.from('GovtReport')
             .select('report_id', countOptions)
             .in('status', activePriorityStatuses)
             .not(priorityColumn, 'is', null)
+          if (isDistrict) {
+            query = query
+              .eq('department_id', record.department_id)
+              .eq('district_id', record.district_id)
+          }
+          return query
+        }
+        const [higherPriority, totalPriority] = await Promise.all([
+          buildRankingQuery()
             .gt(priorityColumn, priorityScore),
-          supabase.from('GovtReport')
-            .select('report_id', countOptions)
-            .in('status', activePriorityStatuses)
-            .not(priorityColumn, 'is', null),
+          buildRankingQuery(),
         ])
         const failedQuery = [higherPriority, totalPriority].find((result) => result.error)
         if (failedQuery) {
@@ -291,7 +458,7 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
 
     loadPriorityRanking()
     return () => { active = false }
-  }, [priorityColumn, priorityScore, record.report_id, record.status])
+  }, [isDistrict, priorityColumn, priorityScore, record.department_id, record.district_id, record.report_id, record.status])
 
   const reporterProfiles = useMemo(
     () => new Map(detail.profiles.map((profile) => [profile.id, profile])),
@@ -588,82 +755,87 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
             </div>
           </section>
 
-          <section className="drawer-section citizen-information-section">
-            <div className="drawer-section-heading">
-              <div><span className="drawer-eyebrow">CITIZEN INFORMATION</span><h3>Person reporting the problem</h3></div>
-            </div>
-            {detail.loading ? <div className="drawer-loading"><span className="loading-spinner" /> Loading reports…</div> : null}
-            {!detail.loading && !detail.reports.length && <p className="detail-muted">No linked citizen submissions are visible in this scope.</p>}
-            {!detail.loading && reporterEntries.map(({ key, report, profile }) => {
-              const reporterName = profile?.full_name || 'Citizen reporter'
-              const reporterInitials = reporterName.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'CR'
-              const citizenDistrictId = profile?.district_id ?? report.district_id
-              return (
-                <article className="citizen-info-card" key={key}>
-                  <div className="citizen-info-heading">
-                    <span aria-hidden="true" className="reporter-avatar">{reporterInitials}</span>
-                    <div>
-                      <span className="reporter-kicker">CITIZEN NAME</span>
-                      <strong>{reporterName}</strong>
-                      <span>Reported {formatDateTime(report.created_at)}</span>
-                    </div>
-                  </div>
-                  <div className="citizen-facts-grid">
-                    <Field label="Email">{profile?.email || 'Not provided'}</Field>
-                    <Field label="Phone">{profile?.phone_number || 'Not provided'}</Field>
-                    <Field label="Address">{profile?.address || 'Not provided'}</Field>
-                    <Field label="District">
-                      {citizenDistrictId == null
-                        ? 'Not provided'
-                        : citizenDistricts.get(citizenDistrictId) || (detail.districtError ? 'District name unavailable' : 'Not recorded')}
-                    </Field>
-                    <Field label="State / Union territory">{profile?.state || 'Not provided'}</Field>
-                    <Field label="PIN code">{profile?.pincode || 'Not provided'}</Field>
-                  </div>
-                </article>
-              )
-            })}
-          </section>
-
           <section className="drawer-section citizen-submissions-section">
             <div className="drawer-section-heading">
-              <div><span className="drawer-eyebrow">CITIZEN SUBMISSION</span><h3>Problem report</h3></div>
+              <div><span className="drawer-eyebrow">CITIZEN SUBMISSIONS</span><h3>Reports and reporters</h3></div>
+              {!detail.loading && (
+                <div className="submission-count-group">
+                  <span className="submission-count" aria-label={`${detail.reports.length} linked citizen reports`}>
+                    {detail.reports.length}<small>reports</small>
+                  </span>
+                  <span className="submission-count" aria-label={`${reporterEntries.length} reporting citizens`}>
+                    {reporterEntries.length}<small>citizens</small>
+                  </span>
+                </div>
+              )}
             </div>
             {detail.loading && <div className="drawer-loading"><span className="loading-spinner" /> Loading reports…</div>}
-            {!detail.loading && !detail.reports.length && <p className="detail-muted">No linked citizen reports are available for this complaint.</p>}
+            {!detail.loading && !detail.reports.length && <p className="detail-muted">No linked citizen submissions are visible in this scope.</p>}
             {!detail.loading && detail.reports.map((report) => {
               const profile = reporterProfiles.get(report.user_id)
               const reportPhotos = report.photos || []
+              const isPrimary = report.id === record.report_id
+              const citizenDistrictId = profile?.district_id ?? report.district_id
               return (
-                <article className={`citizen-report-card${report.id === record.report_id ? ' primary-citizen-report' : ''}`} key={report.id}>
-                  <div className="citizen-report-heading">
-                    <div className="report-reference">
-                      <span className="reporter-kicker">{report.id === record.report_id ? 'ORIGINAL COMPLAINT' : 'RELATED COMPLAINT'}</span>
+                <details className={`citizen-report-accordion${isPrimary ? ' primary-citizen-report' : ''}`} key={report.id}>
+                  <summary className="citizen-report-summary">
+                    <span className={`submission-type-tag${isPrimary ? ' original' : ''}`}>
+                      {isPrimary ? 'Original' : 'Related'}
+                    </span>
+                    <span className="submission-summary-reference">
                       <strong>{report.complaint_number || report.id.slice(0, 8).toUpperCase()}</strong>
-                      <span>Submitted by {profile?.full_name || 'Citizen reporter'} · {formatDateTime(report.created_at)}</span>
+                      <span>{report['Issue Type'] || 'Issue type not specified'}</span>
+                      <small>{profile?.full_name || 'Citizen reporter'} · {formatDateTime(report.created_at)}</small>
+                    </span>
+                    <span aria-hidden="true" className="submission-expand-icon" />
+                  </summary>
+                  <article className="citizen-report-card">
+                    <section className="submission-reporter-profile">
+                      <div className="submission-reporter-heading">
+                        <span className="drawer-eyebrow">SUBMITTED BY</span>
+                        <strong>{profile?.full_name || 'Citizen reporter'}</strong>
+                      </div>
+                      <div className="citizen-info-groups">
+                        <section className="citizen-info-group">
+                          <h4>Contact details</h4>
+                          <div className="citizen-facts-grid contact-facts-grid">
+                            <Field label="Email">{profile?.email || 'Not provided'}</Field>
+                            <Field label="Phone">{profile?.phone_number || 'Not provided'}</Field>
+                          </div>
+                        </section>
+                        <section className="citizen-info-group">
+                          <h4>Address details</h4>
+                          <div className="citizen-facts-grid address-facts-grid">
+                            <Field label="Address">{profile?.address || 'Not provided'}</Field>
+                            <Field label="District">
+                              {citizenDistrictId == null
+                                ? 'Not provided'
+                                : citizenDistricts.get(citizenDistrictId) || (detail.districtError ? 'District name unavailable' : 'Not recorded')}
+                            </Field>
+                            <Field label="State / Union territory">{profile?.state || 'Not provided'}</Field>
+                            <Field label="PIN code">{profile?.pincode || 'Not provided'}</Field>
+                          </div>
+                        </section>
+                      </div>
+                    </section>
+                    <div className="citizen-description">
+                      <div className="citizen-text-field">
+                        <strong>Description</strong>
+                        <p>{report['Description'] || 'No description provided.'}</p>
+                      </div>
+                      <div className="citizen-text-field">
+                        <strong>More details</strong>
+                        <p>{report['MoreDetail'] || 'No additional details provided.'}</p>
+                      </div>
                     </div>
-                  </div>
-                  <div className="citizen-description">
-                    <div className="citizen-issue-type">
-                      <span>Issue type</span>
-                      <strong>{report['Issue Type'] || 'Not specified'}</strong>
+                    <div className="citizen-location"><span>Citizen-provided location</span><strong>{report.location_address || 'Address not provided'}</strong></div>
+                    <div className="citizen-evidence-heading">
+                      <strong>Photos attached to the report</strong>
+                      <span>{reportPhotos.length} photo{reportPhotos.length === 1 ? '' : 's'}</span>
                     </div>
-                    <div className="citizen-text-field">
-                      <strong>Description</strong>
-                      <p>{report['Description'] || 'No description provided.'}</p>
-                    </div>
-                    <div className="citizen-text-field">
-                      <strong>More details</strong>
-                      <p>{report['MoreDetail'] || 'No additional details provided.'}</p>
-                    </div>
-                  </div>
-                  <div className="citizen-location"><span>Citizen-provided location</span><strong>{report.location_address || 'Address not provided'}</strong></div>
-                  <div className="citizen-evidence-heading">
-                    <strong>Photos attached to the report</strong>
-                    <span>{reportPhotos.length} photo{reportPhotos.length === 1 ? '' : 's'}</span>
-                  </div>
-                  <ImageGallery images={reportPhotos} label="Citizen evidence" />
-                </article>
+                    <ImageGallery images={reportPhotos} label="Citizen evidence" />
+                  </article>
+                </details>
               )
             })}
           </section>
@@ -673,17 +845,23 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
             <div className="detail-grid">
               <Field label="Department">{issue.department?.name || 'Not assigned'}</Field>
               <Field label="District">{issue.district?.name || 'Not recorded'}</Field>
-              <Field label="Reporter count">{record.reporter_count ?? 0}</Field>
+              <Field label="Reporter count">
+                <span className="detail-count-value">{record.reporter_count ?? 0}</span>
+              </Field>
               <Field label="Last updated">{formatDateTime(record.updated_at)}</Field>
             </div>
           </section>
 
           <section className="drawer-section verified-location-section">
-            <div className="drawer-section-heading"><div><span className="drawer-eyebrow">VERIFIED LOCATION</span><h3>Location</h3></div></div>
+            <div className="drawer-section-heading"><div><span className="drawer-eyebrow">LOCATION ON RECORD</span><h3>Recorded location</h3></div></div>
             <div className="location-panel">
               <div>
-                <strong>{record.location || 'Location not verified'}</strong>
-                <span>{record.latitude != null && record.longitude != null ? `${record.latitude}, ${record.longitude}` : 'Coordinates not recorded'}</span>
+                <strong>{record.location || 'Location not recorded'}</strong>
+                <span>
+                  {record.latitude != null && record.longitude != null
+                    ? `${record.latitude}, ${record.longitude} · Recorded, not independently verified`
+                    : 'Coordinates not recorded · Location not independently verified'}
+                </span>
               </div>
               {mapsUrl && <a href={mapsUrl} rel="noreferrer" target="_blank">Open map</a>}
             </div>
@@ -692,9 +870,16 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
           <section className="drawer-section ai-assessment-section">
             <div className="drawer-section-heading"><div><span className="drawer-eyebrow">AI-ASSISTED REVIEW</span><h3>Priority score</h3></div></div>
             <article className="assessment-card priority-assessment priority-assessment-wide">
-              <div className="priority-focus-row">
+              <div className="priority-score-rank-grid">
+                <div className="priority-total-score">
+                  <span>Total priority score</span>
+                  <strong>
+                    {priorityDetails?.score == null ? '—' : formatBreakdownValue(priorityDetails.score)}
+                    <small>/100</small>
+                  </strong>
+                </div>
                 <div className="priority-rank-summary" aria-live="polite">
-                  <span>Focus rank</span>
+                  <span>{isDistrict ? 'District priority rank' : 'State priority rank'}</span>
                   <strong>
                     {!isActivePriority
                       ? 'Not active'
@@ -708,19 +893,15 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
                   </strong>
                   <small>
                     {priorityRanking.error && priorityRankIsCurrent
-                      ? 'Could not load active queue ranking'
+                      ? 'Could not load the current rank'
                       : !isActivePriority
-                        ? 'This report is not in the active work queue'
+                        ? 'Not included in the active priority queue'
                         : priorityScore == null
-                          ? 'A focus rank will appear when AI assessment is available'
+                          ? 'Rank unavailable because the priority score is missing'
                           : priorityRankIsCurrent && priorityRanking.rank != null
-                            ? `of ${priorityRanking.total} active scored reports in your authorized scope`
-                            : 'of active scored reports in your authorized scope'}
+                              ? `of ${priorityRanking.total} active scored reports`
+                            : 'of active scored reports'}
                   </small>
-                </div>
-                <div className="priority-confidence-summary">
-                  <span>Model confidence</span>
-                  <strong>{formatConfidence(priorityConfidence)}</strong>
                 </div>
               </div>
             </article>
@@ -728,12 +909,17 @@ function IssueDetailDrawer({ admin, issue, onClose, onUpdated }) {
               <div className="detail-alert detail-alert-error" role="alert">{priorityRanking.error}</div>
             )}
             <details className="priority-explanation-card">
-              <summary>Why did AI give this priority?</summary>
+              <summary>Why this priority?</summary>
               <div className="priority-explanation-content">
-                <PriorityBreakdown level={priorityLevel} value={record.priority_breakdown} />
+                <PriorityBreakdown
+                  level={priorityLevel}
+                  score={priorityScore}
+                  severityScore={record.severity_score}
+                  value={record.priority_breakdown}
+                />
                 <p className="detail-muted">
                   Calculated {formatDateTime(record.priority_calculated_at)}
-                  {priorityDetails?.explanation ? ' · Stored explanation' : ' · Explanation may not be available yet'}
+                  {priorityDetails?.explanation ? ' · Explanation saved with this calculation' : ' · Plain-language explanation unavailable'}
                 </p>
               </div>
             </details>
