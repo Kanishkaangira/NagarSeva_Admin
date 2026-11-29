@@ -662,7 +662,11 @@ function IssuesTable({ issues, loading, filtered = false, onOpenIssue, priorityL
                 </span>
                 {issue.severity_score != null && <span className="table-subtext">{issue.severity_score}/100</span>}
               </td>
-              <td>{issue.reporter_count ?? 0}</td>
+              <td>
+                <span className="reporter-count-value" aria-label={`${issue.reporter_count ?? 0} reporters`}>
+                  {issue.reporter_count ?? 0}
+                </span>
+              </td>
               <td className="priority-cell">
                 <strong className="priority-rank">
                   {issue.priorityRank == null ? '—' : `#${issue.priorityRank}`}
